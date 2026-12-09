@@ -1,0 +1,23 @@
+[package]
+name = "CentraliNox"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+rfd = "0.15"
+walkdir = "2.5"
+winreg = "0.52"
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 'z'        # Optimise pour la taille (ou '3' pour la vitesse maximale)
+lto = true             # Link-Time Optimization : supprime le code mort entre les différentes crates
+codegen-units = 1      # Réduit le parallélisme de compilation pour permettre une meilleure optimisation globale (réduit la taille)
+strip = true           # Supprime complètement les symboles de débogage et les tables de noms
+panic = 'abort'        # Désactive la gestion complexe des unwinds en cas de panic (gagne plusieurs centaines de Ko)
