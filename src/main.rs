@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use eframe::egui::{self, Color32};
+use eframe::egui::{self, Color32, RichText};
 use rfd::FileDialog;
 use std::fs::{self, File};
 use std::io::Write;
@@ -263,84 +263,6 @@ impl eframe::App for NoxturnalApp {
         let colors = ThemeColors::new(self.dark_mode);
         colors.apply(ctx, self.dark_mode);
 
-        // Barre supérieure
-        egui::TopBottomPanel::top("top_panel")
-            .frame(egui::Frame::new().fill(colors.header))
-            .show(ctx, |ui| {
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(8.0);
-                    let (icon, tooltip) = if self.dark_mode {
-                        (true, "Passer en mode clair")
-                    } else {
-                        (false, "Passer en mode sombre")
-                    };
-                    let response = ui
-                        .add(
-                            egui::Button::new("")
-                                .fill(colors.control)
-                                .min_size(egui::vec2(38.0, 38.0)),
-                        )
-                        .on_hover_text(tooltip);
-                    paint_theme_icon(
-                        ui.painter(),
-                        response.rect,
-                        icon,
-                        if icon { colors.highlight } else { colors.accent },
-                        colors.control,
-                    );
-                    if response.clicked() {
-                        self.dark_mode = !self.dark_mode;
-                    }
-                    
-                    // Bouton Réinitialiser le registre conditionné aux droits admin
-                    ui.add_enabled_ui(self.is_admin, |ui| {
-                        let (rect, response) = ui.allocate_exact_size(
-                            egui::vec2(228.0, 38.0),
-                            egui::Sense::click(),
-                        );
-                        let fill = if response.is_pointer_button_down_on() {
-                            colors.accent
-                        } else if response.hovered() {
-                            colors.control
-                        } else {
-                            colors.row
-                        };
-                        ui.painter().rect_filled(
-                            rect,
-                            egui::CornerRadius::same(8),
-                            fill,
-                        );
-                        paint_gear_icon(
-                            ui.painter(),
-                            egui::Rect::from_center_size(
-                                egui::pos2(rect.left() + 18.0, rect.center().y),
-                                egui::vec2(24.0, 24.0),
-                            ),
-                            colors.text,
-                            fill,
-                        );
-                        ui.painter().text(
-                            egui::pos2(rect.left() + 34.0, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            "Réinitialiser le registre",
-                            egui::FontId::proportional(14.0),
-                            if response.enabled() {
-                                colors.text
-                            } else {
-                                colors.muted
-                            },
-                        );
-                        if response.clicked() {
-                            self.reset_defaults();
-                        }
-                    });
-                });
-            });
-            ui.add_space(6.0);
-        });
-
         // Barre de statut inférieure
         egui::TopBottomPanel::bottom("status_bar")
             .frame(egui::Frame::new().fill(colors.panel))
@@ -357,8 +279,113 @@ impl eframe::App for NoxturnalApp {
 
         // Contenu Principal
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(colors.background))
+            .frame(
+                egui::Frame::new()
+                    .fill(colors.background)
+                    .inner_margin(egui::Margin {
+                        left: 20,
+                        right: 20,
+                        top: 20,
+                        bottom: 80,
+                    }),
+            )
             .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(colors.header)
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.label(
+                                    RichText::new("CentraliNox")
+                                        .size(16.0)
+                                        .strong()
+                                        .color(colors.highlight),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "vous aide à centraliser les paramètres par défaut et utilisateurs de Noxturnal",
+                                    )
+                                    .color(colors.muted),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let (icon, tooltip) = if self.dark_mode {
+                                        (true, "Passer en mode clair")
+                                    } else {
+                                        (false, "Passer en mode sombre")
+                                    };
+                                    let response = ui
+                                        .add(
+                                            egui::Button::new("")
+                                                .fill(colors.control)
+                                                .min_size(egui::vec2(38.0, 38.0)),
+                                        )
+                                        .on_hover_text(tooltip);
+                                    paint_theme_icon(
+                                        ui.painter(),
+                                        response.rect,
+                                        icon,
+                                        if icon { colors.highlight } else { colors.accent },
+                                        colors.control,
+                                    );
+                                    if response.clicked() {
+                                        self.dark_mode = !self.dark_mode;
+                                    }
+
+                                    // Bouton Réinitialiser le registre conditionné aux droits admin
+                                    ui.add_enabled_ui(self.is_admin, |ui| {
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            egui::vec2(228.0, 38.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let fill = if response.is_pointer_button_down_on() {
+                                            colors.accent
+                                        } else if response.hovered() {
+                                            colors.control
+                                        } else {
+                                            colors.row
+                                        };
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            egui::CornerRadius::same(8),
+                                            fill,
+                                        );
+                                        paint_gear_icon(
+                                            ui.painter(),
+                                            egui::Rect::from_center_size(
+                                                egui::pos2(rect.left() + 18.0, rect.center().y),
+                                                egui::vec2(24.0, 24.0),
+                                            ),
+                                            colors.text,
+                                            fill,
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 34.0, rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            "Réinitialiser le registre",
+                                            egui::FontId::proportional(14.0),
+                                            if response.enabled() {
+                                                colors.text
+                                            } else {
+                                                colors.muted
+                                            },
+                                        );
+                                        if response.clicked() {
+                                            self.reset_defaults();
+                                        }
+                                    });
+                                },
+                            );
+                        });
+                    });
+
+                ui.add_space(14.0);
             ui.add_space(6.0);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(4.0);
@@ -410,9 +437,9 @@ impl eframe::App for NoxturnalApp {
                             // Affichage avec les variables d'environnement résolues pour visualisation
                             let mut display_user_loc = Self::expand_env(&self.user_location);
                             ui.add_enabled(false, egui::TextEdit::singleline(&mut display_user_loc).desired_width(320.0));
-                            
+
                             if ui.button("🚀 Migrer vers").clicked() { self.apply_user_migration(); }
-                            
+
                             let hint_raw = match self.suffix_opt {
                                 SuffixOption::ComputerName => r"\\<chemin>\Mes Paramètres\Utilisateurs\%computername%",
                                 SuffixOption::UserName => r"\\<chemin>\Mes Paramètres\Utilisateurs\%username%",
@@ -494,8 +521,11 @@ fn paint_theme_icon(
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 600.0]).with_min_inner_size([900.0, 600.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([900.0, 600.0])
+            .with_min_inner_size([900.0, 600.0])
+            .with_title("CentraliNox"),
         ..Default::default()
     };
-    eframe::run_native("Paramètres Noxturnal Centralisés", options, Box::new(|_| Ok(Box::new(NoxturnalApp::default()))))
+    eframe::run_native("CentraliNox", options, Box::new(|_| Ok(Box::new(NoxturnalApp::default()))))
 }
