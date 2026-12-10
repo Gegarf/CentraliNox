@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use eframe::egui;
+use eframe::egui::{self, Color32};
 use rfd::FileDialog;
 use std::fs::{self, File};
 use std::io::Write;
@@ -10,6 +10,86 @@ use winreg::enums::*;
 use winreg::RegKey;
 
 const REG_PATH: &str = r"SOFTWARE\Nox Medical\Noxturnal";
+
+struct ThemeColors {
+    background: Color32,
+    panel: Color32,
+    header: Color32,
+    accent: Color32,
+    highlight: Color32,
+    muted: Color32,
+    danger: Color32,
+    control: Color32,
+    text: Color32,
+    row: Color32,
+    error: Color32,
+}
+
+impl ThemeColors {
+    fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                background: Color32::from_rgb(14, 25, 35),
+                panel: Color32::from_rgb(27, 45, 59),
+                header: Color32::from_rgb(24, 40, 53),
+                accent: Color32::from_rgb(112, 175, 216),
+                highlight: Color32::from_rgb(255, 205, 91),
+                muted: Color32::from_rgb(157, 180, 195),
+                danger: Color32::from_rgb(220, 76, 80),
+                control: Color32::from_rgb(44, 69, 91),
+                text: Color32::from_rgb(226, 237, 244),
+                row: Color32::from_rgb(34, 53, 68),
+                error: Color32::from_rgb(252, 165, 165),
+            }
+        } else {
+            Self {
+                background: Color32::from_rgb(248, 248, 248),
+                panel: Color32::WHITE,
+                header: Color32::from_rgb(234, 244, 249),
+                accent: Color32::from_rgb(112, 175, 216),
+                highlight: Color32::from_rgb(39, 111, 148),
+                muted: Color32::from_rgb(91, 107, 120),
+                danger: Color32::from_rgb(190, 48, 54),
+                control: Color32::from_rgb(226, 239, 246),
+                text: Color32::from_rgb(31, 45, 57),
+                row: Color32::from_rgb(246, 249, 251),
+                error: Color32::from_rgb(176, 38, 44),
+            }
+        }
+    }
+
+    fn apply(&self, ctx: &egui::Context, dark: bool) {
+        let mut style = (*ctx.style()).clone();
+        style.visuals = if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
+        style.visuals.window_fill = self.background;
+        style.visuals.panel_fill = self.background;
+        style.visuals.override_text_color = Some(self.text);
+        style.visuals.hyperlink_color = self.accent;
+        style.visuals.warn_fg_color = self.highlight;
+        style.visuals.error_fg_color = self.error;
+        style.visuals.widgets.noninteractive.bg_fill = self.panel;
+        style.visuals.widgets.noninteractive.fg_stroke.color = self.text;
+        style.visuals.widgets.inactive.bg_fill = self.row;
+        style.visuals.widgets.inactive.fg_stroke.color = self.text;
+        style.visuals.widgets.hovered.bg_fill = self.control;
+        style.visuals.widgets.hovered.fg_stroke.color = self.text;
+        style.visuals.widgets.active.bg_fill = self.accent;
+        style.visuals.widgets.active.fg_stroke.color = self.text;
+        style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+        style.visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+        style.visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
+        style.visuals.selection.bg_fill = if dark {
+            Color32::from_rgb(53, 100, 129)
+        } else {
+            Color32::from_rgb(188, 222, 239)
+        };
+        ctx.set_style(style);
+    }
+}
 
 #[derive(PartialEq, Clone, Copy)]
 enum SuffixOption { ComputerName, UserName }
@@ -36,7 +116,7 @@ impl Default for NoxturnalApp {
             migrate_user_dest: String::new(),
             suffix_opt: SuffixOption::ComputerName,
             copy_files_enabled: true,
-            dark_mode: false,
+            dark_mode: true,
             status_msg: "Vérification des privilèges...".into(),
             is_error: false,
             is_admin: false,
@@ -180,19 +260,79 @@ impl NoxturnalApp {
 
 impl eframe::App for NoxturnalApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.set_visuals(if self.dark_mode { egui::Visuals::dark() } else { egui::Visuals::light() });
+        let colors = ThemeColors::new(self.dark_mode);
+        colors.apply(ctx, self.dark_mode);
 
         // Barre supérieure
-        egui::TopBottomPanel::top("top_panel").show(ctx, |ui| {
+        egui::TopBottomPanel::top("top_panel")
+            .frame(egui::Frame::new().fill(colors.header))
+            .show(ctx, |ui| {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(8.0);
-                    if ui.button(if self.dark_mode { "🔆" } else { "🌙" }).clicked() { self.dark_mode = !self.dark_mode; }
+                    let (icon, tooltip) = if self.dark_mode {
+                        (true, "Passer en mode clair")
+                    } else {
+                        (false, "Passer en mode sombre")
+                    };
+                    let response = ui
+                        .add(
+                            egui::Button::new("")
+                                .fill(colors.control)
+                                .min_size(egui::vec2(38.0, 38.0)),
+                        )
+                        .on_hover_text(tooltip);
+                    paint_theme_icon(
+                        ui.painter(),
+                        response.rect,
+                        icon,
+                        if icon { colors.highlight } else { colors.accent },
+                        colors.control,
+                    );
+                    if response.clicked() {
+                        self.dark_mode = !self.dark_mode;
+                    }
                     
                     // Bouton Réinitialiser le registre conditionné aux droits admin
                     ui.add_enabled_ui(self.is_admin, |ui| {
-                        if ui.button("🔄 Réinitialiser le registre").clicked() {
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(228.0, 38.0),
+                            egui::Sense::click(),
+                        );
+                        let fill = if response.is_pointer_button_down_on() {
+                            colors.accent
+                        } else if response.hovered() {
+                            colors.control
+                        } else {
+                            colors.row
+                        };
+                        ui.painter().rect_filled(
+                            rect,
+                            egui::CornerRadius::same(8),
+                            fill,
+                        );
+                        paint_gear_icon(
+                            ui.painter(),
+                            egui::Rect::from_center_size(
+                                egui::pos2(rect.left() + 18.0, rect.center().y),
+                                egui::vec2(24.0, 24.0),
+                            ),
+                            colors.text,
+                            fill,
+                        );
+                        ui.painter().text(
+                            egui::pos2(rect.left() + 34.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "Réinitialiser le registre",
+                            egui::FontId::proportional(14.0),
+                            if response.enabled() {
+                                colors.text
+                            } else {
+                                colors.muted
+                            },
+                        );
+                        if response.clicked() {
                             self.reset_defaults();
                         }
                     });
@@ -202,11 +342,13 @@ impl eframe::App for NoxturnalApp {
         });
 
         // Barre de statut inférieure
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(egui::Frame::new().fill(colors.panel))
+            .show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
-                let color = if self.is_error { egui::Color32::from_rgb(235, 87, 87) } else { egui::Color32::from_rgb(46, 204, 113) };
+                let color = if self.is_error { colors.danger } else { colors.accent };
                 ui.colored_label(color, "●");
                 ui.label(&self.status_msg);
             });
@@ -214,7 +356,9 @@ impl eframe::App for NoxturnalApp {
         });
 
         // Contenu Principal
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(colors.background))
+            .show(ctx, |ui| {
             ui.add_space(6.0);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add_space(4.0);
@@ -225,9 +369,9 @@ impl eframe::App for NoxturnalApp {
                     ui.label("Ce logiciel doit être exécuté avec des droits administrateur locaux.");
                     ui.add_space(4.0);
                     if self.is_admin {
-                        ui.colored_label(egui::Color32::from_rgb(46, 204, 113), "[ OK ] Droits administrateur validés.");
+                        ui.colored_label(colors.accent, "[ OK ] Droits administrateur validés.");
                     } else {
-                        ui.colored_label(egui::Color32::from_rgb(235, 87, 87), "[ X ] Accès restreint : Relancez l'application en Administrateur.");
+                        ui.colored_label(colors.danger, "[ X ] Accès restreint : Relancez l'application en Administrateur.");
                     }
                     ui.add_space(6.0);
                 });
@@ -303,6 +447,48 @@ impl eframe::App for NoxturnalApp {
                 });
             });
         });
+    }
+}
+
+fn paint_gear_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: Color32,
+    center_color: Color32,
+) {
+    let center = rect.center();
+    let teeth: Vec<egui::Pos2> = (0..32)
+        .map(|index| {
+            let angle = std::f32::consts::TAU * index as f32 / 32.0;
+            let radius = if index % 4 < 2 { 8.5 } else { 6.5 };
+            center + egui::vec2(angle.cos(), angle.sin()) * radius
+        })
+        .collect();
+    painter.add(egui::Shape::convex_polygon(teeth, color, egui::Stroke::NONE));
+    painter.circle_filled(center, 3.0, center_color);
+}
+
+fn paint_theme_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    show_sun: bool,
+    icon_color: Color32,
+    cutout_color: Color32,
+) {
+    let center = rect.center();
+    if show_sun {
+        painter.circle_filled(center, 5.0, icon_color);
+        for ray in 0..8 {
+            let angle = std::f32::consts::TAU * ray as f32 / 8.0;
+            let direction = egui::vec2(angle.cos(), angle.sin());
+            painter.line_segment(
+                [center + direction * 8.0, center + direction * 11.0],
+                egui::Stroke::new(1.8_f32, icon_color),
+            );
+        }
+    } else {
+        painter.circle_filled(center, 7.0, icon_color);
+        painter.circle_filled(center + egui::vec2(3.5, -2.5), 6.0, cutout_color);
     }
 }
 
