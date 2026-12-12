@@ -5,11 +5,15 @@ use rfd::FileDialog;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
 use walkdir::WalkDir;
 use winreg::enums::*;
 use winreg::RegKey;
 
 const REG_PATH: &str = r"SOFTWARE\Nox Medical\Noxturnal";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/Gegarf/CentraliNox/releases/latest";
+const REPOSITORY_URL: &str = "https://github.com/Gegarf/CentraliNox";
 
 struct ThemeColors {
     background: Color32,
@@ -105,6 +109,10 @@ struct NoxturnalApp {
     status_msg: String,
     is_error: bool,
     is_admin: bool,
+    about_open: bool,
+    version_check: Option<Receiver<Result<String, String>>>,
+    latest_version: Option<String>,
+    version_check_error: Option<String>,
 }
 
 impl Default for NoxturnalApp {
@@ -120,6 +128,10 @@ impl Default for NoxturnalApp {
             status_msg: "Vérification des privilèges...".into(),
             is_error: false,
             is_admin: false,
+            about_open: false,
+            version_check: None,
+            latest_version: None,
+            version_check_error: None,
         };
         app.check_admin();
         app.load_registry();
@@ -128,6 +140,40 @@ impl Default for NoxturnalApp {
 }
 
 impl NoxturnalApp {
+    fn check_latest_version(&mut self) {
+        let (sender, receiver) = mpsc::channel();
+        self.version_check = Some(receiver);
+        self.latest_version = None;
+        self.version_check_error = None;
+
+        std::thread::spawn(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(std::time::Duration::from_secs(5))
+                .timeout_read(std::time::Duration::from_secs(10))
+                .build();
+            let result = agent
+                .get(LATEST_RELEASE_URL)
+                .set("User-Agent", "CentraliNox")
+                .call()
+                .map_err(|error| error.to_string())
+                .and_then(|response| {
+                    response
+                        .into_json::<serde_json::Value>()
+                        .map_err(|error| error.to_string())
+                })
+                .and_then(|release| {
+                    release
+                        .get("tag_name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|tag| tag.trim_start_matches('v').to_owned())
+                        .ok_or_else(|| {
+                            "La réponse GitHub ne contient pas de numéro de version.".to_owned()
+                        })
+                });
+            let _ = sender.send(result);
+        });
+    }
+
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
         self.status_msg = msg.into();
         self.is_error = is_error;
@@ -263,6 +309,18 @@ impl eframe::App for NoxturnalApp {
         let colors = ThemeColors::new(self.dark_mode);
         colors.apply(ctx, self.dark_mode);
 
+        if let Some(receiver) = &self.version_check {
+            if let Ok(result) = receiver.try_recv() {
+                match result {
+                    Ok(version) => self.latest_version = Some(version),
+                    Err(error) => self.version_check_error = Some(error),
+                }
+                self.version_check = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+
         // Barre de statut inférieure
         egui::TopBottomPanel::bottom("status_bar")
             .frame(egui::Frame::new().fill(colors.panel))
@@ -315,6 +373,28 @@ impl eframe::App for NoxturnalApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    let (about_rect, about_response) = ui.allocate_exact_size(
+                                        egui::vec2(38.0, 38.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let about_fill = if about_response.is_pointer_button_down_on() {
+                                        colors.accent
+                                    } else if about_response.hovered() {
+                                        colors.control
+                                    } else {
+                                        colors.row
+                                    };
+                                    ui.painter().rect_filled(
+                                        about_rect,
+                                        egui::CornerRadius::same(8),
+                                        about_fill,
+                                    );
+                                    paint_info_icon(ui.painter(), about_rect, colors.text);
+                                    let about_response = about_response.on_hover_text("À propos");
+                                    if about_response.clicked() {
+                                        self.about_open = true;
+                                    }
+
                                     let (icon, tooltip) = if self.dark_mode {
                                         (true, "Passer en mode clair")
                                     } else {
@@ -474,7 +554,92 @@ impl eframe::App for NoxturnalApp {
                 });
             });
         });
+
+        if self.about_open {
+            let checking = self.version_check.is_some();
+            let latest_version = self.latest_version.clone();
+            let version_check_error = self.version_check_error.clone();
+            let mut request_version_check = false;
+            egui::Window::new("À propos de CentraliNox")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(360.0)
+                .open(&mut self.about_open)
+                .show(ctx, |ui| {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("CentraliNox")
+                            .size(18.0)
+                            .strong()
+                            .color(colors.highlight),
+                    );
+                    ui.label("Centralisation des paramètres Noxturnal");
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Version : {APP_VERSION}"));
+                        if ui
+                            .add_enabled(
+                                !checking,
+                                egui::Button::new(if checking {
+                                    "Vérification..."
+                                } else {
+                                    "Vérifier"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            request_version_check = true;
+                        }
+                    });
+                    if let Some(version) = &latest_version {
+                        let current = semver::Version::parse(APP_VERSION);
+                        let latest = semver::Version::parse(version);
+                        match (current, latest) {
+                            (Ok(current), Ok(latest)) if latest > current => {
+                                ui.colored_label(
+                                    colors.highlight,
+                                    format!("Nouvelle version disponible : {version}"),
+                                );
+                            }
+                            (Ok(_), Ok(_)) => {
+                                ui.colored_label(
+                                    colors.accent,
+                                    "Vous utilisez la dernière version.",
+                                );
+                            }
+                            _ => {
+                                ui.colored_label(
+                                    colors.muted,
+                                    format!("Dernière version publiée : {version}"),
+                                );
+                            }
+                        }
+                    }
+                    if let Some(error) = &version_check_error {
+                        ui.colored_label(
+                            colors.danger,
+                            format!("Échec de la vérification : {error}"),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.hyperlink_to("Dépôt GitHub", REPOSITORY_URL);
+                    ui.add_space(4.0);
+                });
+            if request_version_check {
+                self.check_latest_version();
+            }
+        }
     }
+}
+
+fn paint_info_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
+    let center = rect.center();
+    painter.circle_stroke(center, 9.0, egui::Stroke::new(1.8_f32, color));
+    painter.circle_filled(center + egui::vec2(0.0, -4.0), 1.2, color);
+    painter.line_segment(
+        [center + egui::vec2(0.0, -1.0), center + egui::vec2(0.0, 5.0)],
+        egui::Stroke::new(1.8_f32, color),
+    );
 }
 
 fn paint_gear_icon(

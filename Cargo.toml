@@ -1,6 +1,6 @@
 [package]
 name = "CentraliNox"
-version = "0.1.0"
+version = "1.1.0"
 edition = "2021"
 build = "build.rs"
 
@@ -11,6 +11,9 @@ egui = "0.31"
 rfd = "0.15"
 walkdir = "2.5"
 winreg = "0.52"
+semver = "1"
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
 
 [build-dependencies]
 winresource = "0.1"
