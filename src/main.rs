@@ -198,7 +198,7 @@ impl NoxturnalApp {
             Some(Ok(Ok(None))) => {
                 self.update_check_receiver = None;
                 self.available_update = None;
-                self.update_status = Some("✓ Vous utilisez la dernière version.".to_owned());
+                self.update_status = Some("✓ CentraliNox est à jour.".to_owned());
             }
             Some(Ok(Err(error))) => {
                 self.update_check_receiver = None;
@@ -395,6 +395,7 @@ impl eframe::App for NoxturnalApp {
         });
 
         // Contenu Principal
+        let mut open_about = false;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -452,6 +453,7 @@ impl eframe::App for NoxturnalApp {
                                     let about_response = about_response.on_hover_text("À propos");
                                     if about_response.clicked() {
                                         self.about_open = true;
+                                        open_about = true;
                                     }
 
                                     let (icon, tooltip) = if self.dark_mode {
@@ -588,6 +590,10 @@ impl eframe::App for NoxturnalApp {
             });
         });
 
+        if open_about {
+            self.check_for_updates();
+        }
+
         if self.options_open {
             let mut open = self.options_open;
             let mut reset_registry = false;
@@ -641,7 +647,6 @@ impl eframe::App for NoxturnalApp {
         if self.about_open {
             let checking = self.update_check_receiver.is_some();
             let downloading = self.update_download_receiver.is_some();
-            let mut request_update_check = false;
             let mut download_clicked = false;
             let mut open = self.about_open;
             egui::Window::new("À propos de CentraliNox")
@@ -695,35 +700,64 @@ impl eframe::App for NoxturnalApp {
                                     .min_size(egui::vec2(250.0, 38.0)),
                                 )
                                 .clicked();
-                        } else {
-                            let check_label = if checking {
-                                "Vérification en cours…"
-                            } else {
-                                "Vérifier les mises à jour"
-                            };
-                            if ui
-                                .add_enabled(
-                                    !checking,
-                                    egui::Button::new(check_label)
-                                        .min_size(egui::vec2(250.0, 38.0)),
-                                )
-                                .clicked()
-                            {
-                                request_update_check = true;
-                            }
+                        } else if checking {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new("Vérification en cours…")
+                                    .min_size(egui::vec2(250.0, 38.0)),
+                            );
                         }
                         if let Some(status) = &self.update_status {
                             ui.add_space(8.0);
-                            let status_color = if status.starts_with('✓') {
-                                colors.accent
-                            } else if status.starts_with("Échec")
-                                || status.starts_with("Vérification impossible")
-                            {
-                                colors.danger
+                            if let Some(message) = status.strip_prefix("✓ ") {
+                                let color = colors.accent;
+                                let font_id =
+                                    ui.style().text_styles[&egui::TextStyle::Body].clone();
+                                let text_width = ui.fonts(|fonts| {
+                                    fonts
+                                        .layout_no_wrap(message.to_owned(), font_id, color)
+                                        .size()
+                                        .x
+                                });
+                                let left_padding = ((ui.available_width()
+                                    - 16.0
+                                    - ui.spacing().item_spacing.x
+                                    - text_width)
+                                    / 2.0)
+                                    .max(0.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(left_padding);
+                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(16.0, 16.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    let stroke = egui::Stroke::new(2.0_f32, color);
+                                    ui.painter().line_segment(
+                                        [
+                                            icon_rect.left_top() + egui::vec2(2.0, 8.0),
+                                            icon_rect.left_top() + egui::vec2(6.0, 12.0),
+                                        ],
+                                        stroke,
+                                    );
+                                    ui.painter().line_segment(
+                                        [
+                                            icon_rect.left_top() + egui::vec2(6.0, 12.0),
+                                            icon_rect.left_top() + egui::vec2(14.0, 3.0),
+                                        ],
+                                        stroke,
+                                    );
+                                    ui.label(RichText::new(message).color(color));
+                                });
                             } else {
-                                colors.muted
-                            };
-                            ui.label(RichText::new(status).color(status_color));
+                                let status_color = if status.starts_with("Échec")
+                                    || status.starts_with("Vérification impossible")
+                                {
+                                    colors.danger
+                                } else {
+                                    colors.muted
+                                };
+                                ui.label(RichText::new(status).color(status_color));
+                            }
                         }
                         ui.add_space(14.0);
                         ui.separator();
@@ -732,18 +766,8 @@ impl eframe::App for NoxturnalApp {
                     });
                 });
             self.about_open = open;
-            if request_update_check {
-                self.check_for_updates();
-            }
             if download_clicked {
                 self.download_update();
-            }
-            if self.update_check_receiver.is_none()
-                && self.update_download_receiver.is_none()
-                && self.available_update.is_none()
-                && self.update_status.is_none()
-            {
-                self.check_for_updates();
             }
         }
     }
