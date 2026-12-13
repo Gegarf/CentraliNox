@@ -5,7 +5,9 @@ use rfd::FileDialog;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver};
+#[cfg(windows)]
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use walkdir::WalkDir;
 use winreg::enums::*;
 use winreg::RegKey;
@@ -27,6 +29,11 @@ struct ThemeColors {
     text: Color32,
     row: Color32,
     error: Color32,
+}
+
+struct AvailableUpdate {
+    version: semver::Version,
+    download_url: String,
 }
 
 impl ThemeColors {
@@ -109,10 +116,13 @@ struct NoxturnalApp {
     status_msg: String,
     is_error: bool,
     is_admin: bool,
+    options_open: bool,
     about_open: bool,
-    version_check: Option<Receiver<Result<String, String>>>,
-    latest_version: Option<String>,
-    version_check_error: Option<String>,
+    update_check_receiver: Option<Receiver<Result<Option<AvailableUpdate>, String>>>,
+    update_download_receiver: Option<Receiver<Result<(), String>>>,
+    available_update: Option<AvailableUpdate>,
+    update_status: Option<String>,
+    update_should_exit: bool,
 }
 
 impl Default for NoxturnalApp {
@@ -128,10 +138,13 @@ impl Default for NoxturnalApp {
             status_msg: "Vérification des privilèges...".into(),
             is_error: false,
             is_admin: false,
+            options_open: false,
             about_open: false,
-            version_check: None,
-            latest_version: None,
-            version_check_error: None,
+            update_check_receiver: None,
+            update_download_receiver: None,
+            available_update: None,
+            update_status: None,
+            update_should_exit: false,
         };
         app.check_admin();
         app.load_registry();
@@ -140,38 +153,87 @@ impl Default for NoxturnalApp {
 }
 
 impl NoxturnalApp {
-    fn check_latest_version(&mut self) {
+    fn check_for_updates(&mut self) {
+        if self.update_check_receiver.is_some() || self.update_download_receiver.is_some() {
+            return;
+        }
+        self.available_update = None;
+        self.update_status = Some("Vérification en cours…".to_owned());
         let (sender, receiver) = mpsc::channel();
-        self.version_check = Some(receiver);
-        self.latest_version = None;
-        self.version_check_error = None;
-
+        self.update_check_receiver = Some(receiver);
         std::thread::spawn(move || {
-            let agent = ureq::AgentBuilder::new()
-                .timeout_connect(std::time::Duration::from_secs(5))
-                .timeout_read(std::time::Duration::from_secs(10))
-                .build();
-            let result = agent
-                .get(LATEST_RELEASE_URL)
-                .set("User-Agent", "CentraliNox")
-                .call()
-                .map_err(|error| error.to_string())
-                .and_then(|response| {
-                    response
-                        .into_json::<serde_json::Value>()
-                        .map_err(|error| error.to_string())
-                })
-                .and_then(|release| {
-                    release
-                        .get("tag_name")
-                        .and_then(serde_json::Value::as_str)
-                        .map(|tag| tag.trim_start_matches('v').to_owned())
-                        .ok_or_else(|| {
-                            "La réponse GitHub ne contient pas de numéro de version.".to_owned()
-                        })
-                });
+            let result = check_latest_release();
             let _ = sender.send(result);
         });
+    }
+
+    fn download_update(&mut self) {
+        if self.update_download_receiver.is_some() {
+            return;
+        }
+        let Some(download_url) = self
+            .available_update
+            .as_ref()
+            .map(|update| update.download_url.clone())
+        else {
+            return;
+        };
+        self.update_status = Some("Téléchargement de la mise à jour…".to_owned());
+        let (sender, receiver) = mpsc::channel();
+        self.update_download_receiver = Some(receiver);
+        std::thread::spawn(move || {
+            let result = download_and_install_update(&download_url);
+            let _ = sender.send(result);
+        });
+    }
+
+    fn poll_update_results(&mut self) {
+        let result = self.update_check_receiver.as_ref().map(Receiver::try_recv);
+        match result {
+            Some(Ok(Ok(Some(update)))) => {
+                self.update_check_receiver = None;
+                self.available_update = Some(update);
+                self.update_status = None;
+            }
+            Some(Ok(Ok(None))) => {
+                self.update_check_receiver = None;
+                self.available_update = None;
+                self.update_status = Some("✓ Vous utilisez la dernière version.".to_owned());
+            }
+            Some(Ok(Err(error))) => {
+                self.update_check_receiver = None;
+                self.available_update = None;
+                self.update_status = Some(format!("Vérification impossible : {error}"));
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.update_check_receiver = None;
+                self.update_status = Some("La vérification des mises à jour a échoué.".to_owned());
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
+
+        let result = self
+            .update_download_receiver
+            .as_ref()
+            .map(Receiver::try_recv);
+        match result {
+            Some(Ok(Ok(()))) => {
+                self.update_download_receiver = None;
+                self.update_status =
+                    Some("Mise à jour téléchargée. Redémarrage pour l’installer…".to_owned());
+                self.update_should_exit = true;
+            }
+            Some(Ok(Err(error))) => {
+                self.update_download_receiver = None;
+                self.update_status = Some(format!("Échec de la mise à jour : {error}"));
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.update_download_receiver = None;
+                self.update_status =
+                    Some("Le téléchargement de la mise à jour a échoué.".to_owned());
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
+        }
     }
 
     fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -309,16 +371,13 @@ impl eframe::App for NoxturnalApp {
         let colors = ThemeColors::new(self.dark_mode);
         colors.apply(ctx, self.dark_mode);
 
-        if let Some(receiver) = &self.version_check {
-            if let Ok(result) = receiver.try_recv() {
-                match result {
-                    Ok(version) => self.latest_version = Some(version),
-                    Err(error) => self.version_check_error = Some(error),
-                }
-                self.version_check = None;
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            }
+        self.poll_update_results();
+        if self.update_should_exit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.update_check_receiver.is_some() || self.update_download_receiver.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
         // Barre de statut inférieure
@@ -418,48 +477,22 @@ impl eframe::App for NoxturnalApp {
                                         self.dark_mode = !self.dark_mode;
                                     }
 
-                                    // Bouton Réinitialiser le registre conditionné aux droits admin
-                                    ui.add_enabled_ui(self.is_admin, |ui| {
-                                        let (rect, response) = ui.allocate_exact_size(
-                                            egui::vec2(228.0, 38.0),
-                                            egui::Sense::click(),
-                                        );
-                                        let fill = if response.is_pointer_button_down_on() {
-                                            colors.accent
-                                        } else if response.hovered() {
-                                            colors.control
-                                        } else {
-                                            colors.row
-                                        };
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            egui::CornerRadius::same(8),
-                                            fill,
-                                        );
-                                        paint_gear_icon(
-                                            ui.painter(),
-                                            egui::Rect::from_center_size(
-                                                egui::pos2(rect.left() + 18.0, rect.center().y),
-                                                egui::vec2(24.0, 24.0),
-                                            ),
-                                            colors.text,
-                                            fill,
-                                        );
-                                        ui.painter().text(
-                                            egui::pos2(rect.left() + 34.0, rect.center().y),
-                                            egui::Align2::LEFT_CENTER,
-                                            "Réinitialiser le registre",
-                                            egui::FontId::proportional(14.0),
-                                            if response.enabled() {
-                                                colors.text
-                                            } else {
-                                                colors.muted
-                                            },
-                                        );
-                                        if response.clicked() {
-                                            self.reset_defaults();
-                                        }
-                                    });
+                                    let options = ui
+                                        .add(
+                                            egui::Button::new("")
+                                                .fill(colors.control)
+                                                .min_size(egui::vec2(38.0, 38.0)),
+                                        )
+                                        .on_hover_text("Options");
+                                    paint_gear_icon(
+                                        ui.painter(),
+                                        options.rect,
+                                        colors.text,
+                                        colors.control,
+                                    );
+                                    if options.clicked() {
+                                        self.options_open = true;
+                                    }
                                 },
                             );
                         });
@@ -555,81 +588,311 @@ impl eframe::App for NoxturnalApp {
             });
         });
 
-        if self.about_open {
-            let checking = self.version_check.is_some();
-            let latest_version = self.latest_version.clone();
-            let version_check_error = self.version_check_error.clone();
-            let mut request_version_check = false;
-            egui::Window::new("À propos de CentraliNox")
+        if self.options_open {
+            let mut open = self.options_open;
+            let mut reset_registry = false;
+            egui::Window::new("Options")
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
-                .default_width(360.0)
-                .open(&mut self.about_open)
+                .default_width(400.0)
+                .frame(popup_frame(ctx))
                 .show(ctx, |ui| {
-                    ui.add_space(4.0);
                     ui.label(
-                        RichText::new("CentraliNox")
-                            .size(18.0)
+                        RichText::new("Paramètres du registre")
+                            .size(20.0)
                             .strong()
                             .color(colors.highlight),
                     );
-                    ui.label("Centralisation des paramètres Noxturnal");
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Restaurez les emplacements Noxturnal par défaut.")
+                            .size(12.0)
+                            .color(colors.muted),
+                    );
                     ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        ui.label(format!("Version : {APP_VERSION}"));
-                        if ui
-                            .add_enabled(
-                                !checking,
-                                egui::Button::new(if checking {
-                                    "Vérification..."
-                                } else {
-                                    "Vérifier"
-                                }),
+                    ui.separator();
+                    ui.add_space(10.0);
+                    ui.add_enabled_ui(self.is_admin, |ui| {
+                        reset_registry = ui
+                            .add(
+                                egui::Button::new("Réinitialiser le registre")
+                                    .fill(colors.row)
+                                    .min_size(egui::vec2(250.0, 38.0)),
                             )
-                            .clicked()
-                        {
-                            request_version_check = true;
-                        }
+                            .clicked();
                     });
-                    if let Some(version) = &latest_version {
-                        let current = semver::Version::parse(APP_VERSION);
-                        let latest = semver::Version::parse(version);
-                        match (current, latest) {
-                            (Ok(current), Ok(latest)) if latest > current => {
-                                ui.colored_label(
-                                    colors.highlight,
-                                    format!("Nouvelle version disponible : {version}"),
-                                );
-                            }
-                            (Ok(_), Ok(_)) => {
-                                ui.colored_label(
-                                    colors.accent,
-                                    "Vous utilisez la dernière version.",
-                                );
-                            }
-                            _ => {
-                                ui.colored_label(
-                                    colors.muted,
-                                    format!("Dernière version publiée : {version}"),
-                                );
-                            }
-                        }
-                    }
-                    if let Some(error) = &version_check_error {
-                        ui.colored_label(
-                            colors.danger,
-                            format!("Échec de la vérification : {error}"),
+                    if !self.is_admin {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("Droits administrateur requis.")
+                                .size(12.0)
+                                .color(colors.muted),
                         );
                     }
-                    ui.add_space(8.0);
-                    ui.hyperlink_to("Dépôt GitHub", REPOSITORY_URL);
-                    ui.add_space(4.0);
                 });
-            if request_version_check {
-                self.check_latest_version();
+            self.options_open = open;
+            if reset_registry {
+                self.reset_defaults();
+            }
+        }
+
+        if self.about_open {
+            let checking = self.update_check_receiver.is_some();
+            let downloading = self.update_download_receiver.is_some();
+            let mut request_update_check = false;
+            let mut download_clicked = false;
+            let mut open = self.about_open;
+            egui::Window::new("À propos de CentraliNox")
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .frame(popup_frame(ctx))
+                .collapsible(false)
+                .resizable(false)
+                .default_width(440.0)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    ui.set_min_width(400.0);
+                    ui.vertical_centered(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(48.0, 48.0), egui::Sense::hover());
+                        paint_info_icon(ui.painter(), icon_rect, colors.highlight);
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new("CentraliNox")
+                                .size(25.0)
+                                .strong()
+                                .color(colors.highlight),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new("Centralisation des paramètres Noxturnal")
+                                .size(13.0)
+                                .color(colors.muted),
+                        );
+                        ui.add_space(16.0);
+                        ui.separator();
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("VERSION {APP_VERSION}"))
+                                .size(11.0)
+                                .strong()
+                                .color(colors.highlight),
+                        );
+                        ui.add_space(14.0);
+
+                        if let Some(update) = &self.available_update {
+                            ui.label(format!("La version {} est disponible.", update.version));
+                            download_clicked = ui
+                                .add_enabled(
+                                    !downloading,
+                                    egui::Button::new(if downloading {
+                                        "Téléchargement…"
+                                    } else {
+                                        "Installer la mise à jour"
+                                    })
+                                    .fill(colors.accent)
+                                    .min_size(egui::vec2(250.0, 38.0)),
+                                )
+                                .clicked();
+                        } else {
+                            let check_label = if checking {
+                                "Vérification en cours…"
+                            } else {
+                                "Vérifier les mises à jour"
+                            };
+                            if ui
+                                .add_enabled(
+                                    !checking,
+                                    egui::Button::new(check_label)
+                                        .min_size(egui::vec2(250.0, 38.0)),
+                                )
+                                .clicked()
+                            {
+                                request_update_check = true;
+                            }
+                        }
+                        if let Some(status) = &self.update_status {
+                            ui.add_space(8.0);
+                            let status_color = if status.starts_with('✓') {
+                                colors.accent
+                            } else if status.starts_with("Échec")
+                                || status.starts_with("Vérification impossible")
+                            {
+                                colors.danger
+                            } else {
+                                colors.muted
+                            };
+                            ui.label(RichText::new(status).color(status_color));
+                        }
+                        ui.add_space(14.0);
+                        ui.separator();
+                        ui.add_space(6.0);
+                        ui.hyperlink_to("Découvrir le projet sur GitHub", REPOSITORY_URL);
+                    });
+                });
+            self.about_open = open;
+            if request_update_check {
+                self.check_for_updates();
+            }
+            if download_clicked {
+                self.download_update();
+            }
+            if self.update_check_receiver.is_none()
+                && self.update_download_receiver.is_none()
+                && self.available_update.is_none()
+                && self.update_status.is_none()
+            {
+                self.check_for_updates();
             }
         }
     }
+}
+
+fn popup_frame(ctx: &egui::Context) -> egui::Frame {
+    let visuals = ctx.style().visuals.clone();
+    egui::Frame::new()
+        .fill(visuals.window_fill)
+        .stroke(visuals.window_stroke)
+        .corner_radius(visuals.window_corner_radius)
+        .inner_margin(egui::Margin::same(16))
+        .shadow(visuals.window_shadow)
+}
+
+fn check_latest_release() -> Result<Option<AvailableUpdate>, String> {
+    let release = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(5))
+        .timeout_read(std::time::Duration::from_secs(10))
+        .build()
+        .get(LATEST_RELEASE_URL)
+        .set(
+            "User-Agent",
+            concat!("CentraliNox/", env!("CARGO_PKG_VERSION")),
+        )
+        .call()
+        .map_err(|error| error.to_string())?
+        .into_json::<serde_json::Value>()
+        .map_err(|error| error.to_string())?;
+
+    let tag = release
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "La réponse GitHub ne contient pas de numéro de version.".to_owned())?;
+    let latest = semver::Version::parse(tag.trim_start_matches('v'))
+        .map_err(|error| format!("version publiée invalide : {error}"))?;
+    let current = semver::Version::parse(APP_VERSION)
+        .expect("la version définie dans Cargo.toml doit être valide");
+    if latest <= current {
+        return Ok(None);
+    }
+
+    let download_url = release
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|assets| {
+            assets.iter().find_map(|asset| {
+                let name = asset.get("name").and_then(serde_json::Value::as_str)?;
+                if name == "CentraliNox.exe" {
+                    asset
+                        .get("browser_download_url")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+        })
+        .ok_or_else(|| {
+            "Le fichier CentraliNox.exe est absent de la dernière publication.".to_owned()
+        })?;
+
+    Ok(Some(AvailableUpdate {
+        version: latest,
+        download_url,
+    }))
+}
+
+#[cfg(windows)]
+fn download_and_install_update(url: &str) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+
+    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+    let executable_name = executable
+        .file_name()
+        .ok_or_else(|| "Nom de l’exécutable introuvable.".to_owned())?
+        .to_string_lossy();
+    let parent = executable
+        .parent()
+        .ok_or_else(|| "Dossier de l’exécutable introuvable.".to_owned())?;
+    let process_id = std::process::id();
+    let downloaded = parent.join(format!("{executable_name}.download-{process_id}"));
+    let updater = parent.join(format!("{executable_name}.update-{process_id}.ps1"));
+    let response = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(5))
+        .timeout_read(std::time::Duration::from_secs(120))
+        .build()
+        .get(url)
+        .set(
+            "User-Agent",
+            concat!("CentraliNox/", env!("CARGO_PKG_VERSION")),
+        )
+        .call()
+        .map_err(|error| error.to_string())?;
+    let mut contents = Vec::new();
+    response
+        .into_reader()
+        .read_to_end(&mut contents)
+        .map_err(|error| error.to_string())?;
+    if !contents.starts_with(b"MZ") {
+        return Err("Le fichier téléchargé n’est pas un exécutable Windows valide.".to_owned());
+    }
+    fs::write(&downloaded, contents).map_err(|error| error.to_string())?;
+
+    let script = r#"
+param([int]$processId, [string]$downloadedPath, [string]$targetPath)
+$ErrorActionPreference = 'Stop'
+try {
+    Wait-Process -Id $processId -ErrorAction SilentlyContinue
+    Move-Item -LiteralPath $downloadedPath -Destination $targetPath -Force
+    Start-Process -FilePath $targetPath
+    Remove-Item -LiteralPath $PSCommandPath -Force
+} catch {
+    Add-Type -AssemblyName System.Windows.Forms
+    [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'CentraliNox - mise à jour') | Out-Null
+}
+"#;
+    if let Err(error) = fs::write(&updater, script) {
+        let _ = fs::remove_file(&downloaded);
+        return Err(error.to_string());
+    }
+    let spawn_result = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&updater)
+        .arg(process_id.to_string())
+        .arg(&downloaded)
+        .arg(&executable)
+        .creation_flags(0x08000000)
+        .spawn();
+    if let Err(error) = spawn_result {
+        let _ = fs::remove_file(&downloaded);
+        let _ = fs::remove_file(&updater);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn download_and_install_update(_url: &str) -> Result<(), String> {
+    Err("L’installation automatique est disponible uniquement sous Windows.".to_owned())
 }
 
 fn paint_info_icon(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
