@@ -1,4 +1,4 @@
-name: Build Windows sur Release
+name: Build Windows x64 sur Release
 
 on:
   release:
@@ -17,12 +17,39 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Compiler le binaire Windows
-        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Vérifier la version du tag
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = $metadata.packages | Where-Object { $_.name -eq 'CentraliNox' } |
+            Select-Object -ExpandProperty version
+          $tagVersion = $env:RELEASE_TAG -creplace '^v', ''
+          if (-not $version -or $tagVersion -cne $version) {
+            throw "Le tag de publication $env:RELEASE_TAG ne correspond pas à la version $version de Cargo.toml."
+          }
 
-      - name: Publier le .exe sur la Release
+      - name: Compiler le binaire Windows x64
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+
+      - name: Exécuter les tests Windows x64
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+
+      - name: Calculer l’empreinte SHA-256
+        shell: pwsh
+        run: |
+          $exe = 'target/x86_64-pc-windows-msvc/release/CentraliNox.exe'
+          (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() |
+            Set-Content -LiteralPath "$exe.sha256" -Encoding ascii
+
+      - name: Publier l’exécutable et son empreinte sur la Release
         uses: softprops/action-gh-release@v3
         with:
-          files: target/x86_64-pc-windows-msvc/release/CentraliNox.exe
+          fail_on_unmatched_files: true
+          files: |
+            target/x86_64-pc-windows-msvc/release/CentraliNox.exe
+            target/x86_64-pc-windows-msvc/release/CentraliNox.exe.sha256
           generate_release_notes: true
           overwrite_files: true
